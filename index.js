@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import process from 'node:process';
 import { authenticate } from '@google-cloud/local-auth';
 import { google } from 'googleapis';
-import puppeteer from 'puppeteer';
+import { scrapeNewCards, updateBalances } from './scraper.js';
 
 const SCOPES = ['https://www.googleapis.com/auth/gmail.readonly'];
 const CREDENTIALS_PATH = path.join(process.cwd(), 'credentials.json');
@@ -76,60 +76,24 @@ const getMessageBody = (payload) => {
 
 const extractEGiftUrl = (html) => {
    if (!html) return null;
-   // The eGift links go through an AWS tracking redirect to egift.activationspot.com
-   // Extract the actual activationspot URL from the tracking URL
    const trackingMatch = html.match(/href=["'](https?:\/\/[^"']*awstrack[^"']*activationspot[^"']*?)["']/i);
    if (trackingMatch) {
-      // Decode the nested URL from the tracking redirect
       const decoded = decodeURIComponent(trackingMatch[1]);
       const innerMatch = decoded.match(/(https:\/\/egift\.activationspot\.com\/egift\?[^\s/]+)/);
       if (innerMatch) return innerMatch[1];
-      return trackingMatch[1]; // fallback to the tracking URL
+      return trackingMatch[1];
    }
 
-   // Direct activationspot link
    const directMatch = html.match(/href=["'](https?:\/\/egift\.activationspot\.com\/[^"']+)["']/i);
    if (directMatch) return directMatch[1];
 
    return null;
 }
 
-const scrapeGiftCard = async (page, url, isFirst) => {
-   await page.goto(url, { waitUntil: 'networkidle2', timeout: 60000 });
-
-   if (isFirst) {
-      // First page may have captcha — give it time
-      await new Promise(r => setTimeout(r, 10000));
-      try { await page.waitForNetworkIdle({ timeout: 10000 }); } catch (e) { }
-   }
-
-   // Poll for card content to appear (up to 15s)
-   for (let i = 0; i < 30; i++) {
-      await new Promise(r => setTimeout(r, 500));
-      try {
-         const text = await page.evaluate(() => document.body.innerText);
-         const cardMatch = text.match(/Card\s*#:\s*([\d\s]+)/i);
-         if (cardMatch) {
-            const pinMatch = text.match(/PIN:\s*(\d+)/i);
-            const amountMatch = text.match(/\$(\d+\.\d{2})/);
-            return {
-               cardNumber: cardMatch[1].trim(),
-               pin: pinMatch ? pinMatch[1] : null,
-               amount: amountMatch ? amountMatch[1] : null,
-            };
-         }
-      } catch (e) {
-         // Page may be navigating, keep polling
-      }
-   }
-
-   return null;
-}
-
 const run = async () => {
    const gmail = await connect();
-   const existingCards = loadCards();
-   const existingEmails = new Set(existingCards.map(c => c.emailId));
+   const cards = loadCards();
+   const existingEmails = new Set(cards.map(c => c.emailId));
 
    // Fetch all Domino's gift card emails
    let allMessages = [];
@@ -151,7 +115,7 @@ const run = async () => {
 
    console.log(`Found ${allMessages.length} gift card emails`);
 
-   // Extract eGift URLs from all emails first
+   // Extract eGift URLs from new emails
    const toScrape = [];
 
    for (const msg of allMessages) {
@@ -179,54 +143,32 @@ const run = async () => {
       toScrape.push({ eGiftUrl, subject, date, emailId: msg.id });
    }
 
-   if (toScrape.length === 0) {
-      console.log('No new gift cards to process.');
-      return;
-   }
+   if (toScrape.length > 0) {
+      console.log(`\n${toScrape.length} new gift cards to scrape...\n`);
 
-   console.log(`\n${toScrape.length} new gift cards to scrape...\n`);
+      const results = await scrapeNewCards(toScrape);
 
-   // Launch browser and scrape each eGift page
-   const browser = await puppeteer.launch({
-      headless: false,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-blink-features=AutomationControlled'],
-   });
-   const page = await browser.newPage();
-   await page.setUserAgent('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36');
-   await page.evaluateOnNewDocument(() => {
-      Object.defineProperty(navigator, 'webdriver', { get: () => false });
-   });
-
-   let newCards = 0;
-
-   for (const item of toScrape) {
-      console.log(`Scraping: ${item.subject}`);
-      try {
-         const card = await scrapeGiftCard(page, item.eGiftUrl);
-         if (card) {
-            existingCards.push({
-               cardNumber: card.cardNumber,
-               pin: card.pin,
-               amount: card.amount,
-               subject: item.subject,
-               date: item.date,
-               eGiftUrl: item.eGiftUrl,
-               emailId: item.emailId,
-            });
-            existingEmails.add(item.emailId);
-            saveCards(existingCards); // Save after each to avoid losing progress
-            newCards++;
-            console.log(`  Card: ${card.cardNumber} | PIN: ${card.pin} | $${card.amount}`);
-         } else {
-            console.log(`  Could not parse card details`);
-         }
-      } catch (err) {
-         console.log(`  Error: ${err.message}`);
+      for (const card of results) {
+         cards.push({
+            cardNumber: card.cardNumber,
+            pin: card.pin,
+            amount: card.amount,
+            subject: card.subject,
+            date: card.date,
+            eGiftUrl: card.eGiftUrl,
+            emailId: card.emailId,
+         });
+         existingEmails.add(card.emailId);
+         saveCards(cards);
       }
+
+      console.log(`\n${results.length} new cards added. ${cards.length} total cards stored.`);
+   } else {
+      console.log('No new gift cards to process.');
    }
 
-   await browser.close();
-   console.log(`\nDone. ${newCards} new cards added. ${existingCards.length} total cards stored.`);
+   // Update balances for cards that aren't $0
+   await updateBalances(cards, saveCards);
 }
 
 await run();
