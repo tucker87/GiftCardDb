@@ -1,30 +1,34 @@
-import puppeteer from 'puppeteer';
+import path from 'node:path';
+import os from 'node:os';
+import { chromium } from 'playwright';
 
 const BALANCE_CHECK_URL = 'https://wbiprod.storedvalue.com/wbir/clients/dominos';
 
 const launchBrowser = async () => {
-   const browser = await puppeteer.launch({
-      headless: false,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-blink-features=AutomationControlled'],
-   });
-   const page = await browser.newPage();
-   await page.setUserAgent('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36');
-   await page.evaluateOnNewDocument(() => {
-      Object.defineProperty(navigator, 'webdriver', { get: () => false });
-   });
-   return { browser, page };
+   const context = await chromium.launchPersistentContext(
+      path.join(os.homedir(), '.config/google-chrome/Default'),
+      {
+         headless: false,
+         channel: 'chrome',
+         args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-blink-features=AutomationControlled'],
+         viewport: null,
+      }
+   );
+   context.setDefaultTimeout(300000);
+   const page = context.pages()[0] || await context.newPage();
+   return { browser: context, page };
 };
 
 export const scrapeGiftCard = async (page, url, isFirst) => {
-   await page.goto(url, { waitUntil: 'networkidle2', timeout: 60000 });
+   await page.goto(url, { waitUntil: 'networkidle', timeout: 60000 });
 
    if (isFirst) {
-      await new Promise(r => setTimeout(r, 10000));
-      try { await page.waitForNetworkIdle({ timeout: 10000 }); } catch (e) { }
+      await page.waitForTimeout(10000);
+      try { await page.waitForLoadState('networkidle', { timeout: 10000 }); } catch (e) { }
    }
 
    for (let i = 0; i < 30; i++) {
-      await new Promise(r => setTimeout(r, 500));
+      await page.waitForTimeout(500);
       try {
          const text = await page.evaluate(() => document.body.innerText);
          const cardMatch = text.match(/Card\s*#:\s*([\d\s]+)/i);
@@ -68,36 +72,20 @@ export const scrapeNewCards = async (toScrape) => {
 };
 
 export const checkBalance = async (page, cardNumber, pin) => {
-   await page.goto(BALANCE_CHECK_URL, { waitUntil: 'networkidle2', timeout: 60000 });
+   await page.goto(BALANCE_CHECK_URL, { waitUntil: 'networkidle', timeout: 60000 });
 
    // Fill in card number and pin
    await page.waitForSelector('#cardNo', { timeout: 15000 });
-   const cardInput = await page.$('#cardNo');
-   const pinInput = await page.$('#pin');
+   await page.fill('#cardNo', cardNumber.replace(/\s/g, ''));
+   await page.fill('#pin', pin);
 
-   if (!cardInput || !pinInput) {
-      throw new Error('Could not find card/pin inputs on balance check page');
-   }
+   // Wait for user to solve captcha and click submit
+   console.log('  Solve the captcha and click Submit...');
 
-   await cardInput.click({ clickCount: 3 });
-   await cardInput.type(cardNumber.replace(/\s/g, ''));
-   await pinInput.click({ clickCount: 3 });
-   await pinInput.type(pin);
-
-   // Submit the form
-   const submitBtn = await page.$('button[type="submit"]');
-   await submitBtn.click();
-
-   await page.waitForNetworkIdle({ timeout: 15000 }).catch(() => { });
-
-   // Extract balance from result
-   for (let i = 0; i < 20; i++) {
-      await new Promise(r => setTimeout(r, 500));
-      const balanceElement = await page.$(".card-bal-val")
-      return balanceElement.innerText
-   }
-
-   return null;
+   // Wait for the balance value to appear
+   const balanceEl = await page.waitForSelector('.card-bal-val', { timeout: 300000 });
+   const text = await balanceEl.innerText();
+   return text.replace('$', '').trim();
 };
 
 export const updateBalances = async (cards, saveCards) => {
@@ -113,6 +101,11 @@ export const updateBalances = async (cards, saveCards) => {
    const { browser, page } = await launchBrowser();
 
    for (const card of cardsToCheck) {
+      if (!browser.isConnected()) {
+         console.log('Browser closed — stopping.');
+         return;
+      }
+
       console.log(`Checking balance: ${card.cardNumber}`);
       try {
          const balance = await checkBalance(page, card.cardNumber, card.pin);
@@ -126,9 +119,13 @@ export const updateBalances = async (cards, saveCards) => {
             console.log(`  Could not retrieve balance`);
          }
       } catch (err) {
+         if (!browser.isConnected()) {
+            console.log('  Browser closed — stopping.');
+            return;
+         }
          console.log(`  Error: ${err.message}`);
       }
    }
 
-   await browser.close();
+   if (browser.isConnected()) await browser.close();
 };
